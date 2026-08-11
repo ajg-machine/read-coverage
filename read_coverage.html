@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Read Coverage</title>
+    </head>
+    <body>
+        <noscript>Application requires JavaScript to be loaded.</noscript>
+        <script>
+"use strict";
+
+let URL = "https://cdn.jsdelivr.net/gh/ajg-machine/read-coverage@main/read_coverage_main.html";
+
+async function replacePage(url) {
+    try {
+        let response = await fetch(url, {cache: "no-cache"});
+        if (!response.ok) throw new Error(response);
+        let text = await response.text();
+        
+        let tmpDiv = document.createElement("div");
+        tmpDiv.innerHTML = text;
+        
+        // Update title
+        let newTitle = tmpDiv.querySelector("title");
+        if (newTitle) {
+            document.title = newTitle.textContent;
+        }
+        
+        // Update favicon
+        let faviconLink = tmpDiv.querySelector("link[rel='icon'], link[rel='shortcut icon']");
+        if (faviconLink) {
+            let newFavicon = document.createElement("link");
+            newFavicon.rel = faviconLink.rel;
+            newFavicon.href = faviconLink.href;
+            let oldFavicon = document.querySelector("link[rel='icon'], link[rel='shortcut icon']");
+            if (oldFavicon) oldFavicon.remove();
+            document.head.appendChild(newFavicon);
+        }
+        
+        document.open();
+        document.write(text);
+        document.close();
+    } catch (error) {
+        document.querySelector("body").textContent = `Error: ${error.message}`;
+    }
+}
+
+replacePage(URL);
+
+        </script>
+    </body>
+</html>
