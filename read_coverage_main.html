@@ -4121,28 +4121,64 @@ async function makeQuantifications(locsInputs, coverageInputs, {
 
 function inferFileType(fileName) {
     let type =
-        fileName.match(/\.html$/i) ? {mime: "text/html", extension: ".html"} :
-        fileName.match(/\.txt$/i) ? {mime: "text/plain", extension: ".txt"} :
-        fileName.match(/\.tsv$/i) ? {mime: "text/tab-separated-values", extension: ".tsv"} :
-        fileName.match(/\.xlsm$/i) ? {mime: "application/vnd.ms-excel.sheet.macroEnabled.12", extension: ".xlsm"} :
+        fileName.match(/\.html$/i) ? {mime: "text/html", extension: ".html", description: "HTML document"} :
+        fileName.match(/\.txt$/i) ? {mime: "text/plain", extension: ".txt", description: "Text document"} :
+        fileName.match(/\.tsv$/i) ? {mime: "text/tab-separated-values", extension: ".tsv", description: "Tab-separated values"} :
+        fileName.match(/\.xlsm$/i) ? {mime: "application/vnd.ms-excel.sheet.macroEnabled.12", extension: ".xlsm", description: "Excel macro-enabled workbook"} :
         null;
     return type;
 }
 
 
 async function downloadFile(stream, name, type=null) {
+    // Firefox and Safari have no file picker: fall back to a plain browser
+    // download, which silently writes to the download folder. Only the absence
+    // of the API triggers the fallback, so that a cancelled or denied picker
+    // still aborts instead of downloading behind the user's back.
+    if (typeof showSaveFilePicker !== "function") {
+        return downloadFileWithoutPicker(stream, name, type);
+    }
     let options = {
         startIn: "downloads",
         suggestedName: name,
     };
     if (type != null) {
-        options.types = [{accept: {}}];
+        // The description must be given and must not contain "*": on Windows,
+        // an empty description makes the browser fall back to a registry-derived
+        // label that can be "*.tsv", and a "*" in that label makes the native save
+        // dialog hide the extension in the file name box. As the browser sets no
+        // default extension, the file is then saved without any extension.
+        // Excluding the "all files" option prevents the same loss when picking it.
+        options.excludeAcceptAllOption = true;
+        options.types = [{description: type.description, accept: {}}];
         options.types[0].accept[type.mime] = [type.extension];
     }
     let handle = await showSaveFilePicker(options);
     let writable = await handle.createWritable();
     await stream.pipeTo(writable);
     return handle;
+}
+
+
+async function downloadFileWithoutPicker(stream, name, type=null) {
+    let chunks = [];
+    let reader = stream.getReader();
+    while (true) {
+        let {done, value} = await reader.read();
+        if (done) break;
+        chunks.push(value);
+    }
+    let blob = new Blob(chunks, {type: type != null ? type.mime : "application/octet-stream"});
+    let url = URL.createObjectURL(blob);
+    let link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    // Revoking right away can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return {name};
 }
 
 
