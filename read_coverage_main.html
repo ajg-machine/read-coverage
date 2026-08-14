@@ -1035,7 +1035,7 @@ class LinkedList {
 
 class BufferedFile {
 
-    constructor(file, maxBufferCount=100, bufferSize=32768) {
+    constructor(file, maxBufferCount=25, bufferSize=131072) {
         this.file = file;
         this.buffers = new LinkedList();
         this.maxBufferCount = maxBufferCount;
@@ -1048,7 +1048,8 @@ class BufferedFile {
             if (offset >= buffer.offset && offset + length <= buffer.offset + buffer.length) {
                 this.buffers.promoteToTop(node);
                 let start = offset - buffer.offset;
-                return (await buffer.buffer).slice(start, start + length);
+                let arrayBuffer = await buffer.buffer;
+                return new Uint8Array(arrayBuffer, start, Math.min(length, arrayBuffer.byteLength - start));
             }
         }
         while (this.buffers.length >= this.maxBufferCount) {
@@ -1061,7 +1062,8 @@ class BufferedFile {
             length: bufferLength
         };
         this.buffers.addToTop(buffer);
-        return (await buffer.buffer).slice(0, length);;
+        let arrayBuffer = await buffer.buffer;
+        return new Uint8Array(arrayBuffer, 0, Math.min(length, arrayBuffer.byteLength));
     }
 
     async close() {
@@ -1074,14 +1076,30 @@ class BufferedFile {
 async function readFile(file, offset, length, compressed) {
     let buffer = await file.read(offset, length);
     if (compressed) buffer = await decompress(buffer);
-    return new DataView(buffer);
+    return ArrayBuffer.isView(buffer)
+        ? new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        : new DataView(buffer);
 }
 
 
 async function decompress(buffer) {
     let decompressor = new DecompressionStream("deflate");
-    let stream = new Blob([buffer]).stream().pipeThrough(decompressor);
-    return await new Response(stream).arrayBuffer();
+    let writer = decompressor.writable.getWriter();
+    writer.write(buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer);
+    writer.close();
+    let reader = decompressor.readable.getReader();
+    let chunks = [];
+    let total = 0;
+    let result;
+    while (!(result = await reader.read()).done) {
+        chunks.push(result.value);
+        total += result.value.length;
+    }
+    if (chunks.length === 1) return chunks[0].buffer.byteLength === total ? chunks[0].buffer : chunks[0].slice().buffer;
+    let out = new Uint8Array(total);
+    let offset = 0;
+    for (let chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+    return out.buffer;
 }
 
 
@@ -1144,7 +1162,7 @@ async function readChrTreeNode(file, offset, keySize, chrList={}) {
     offset = 0;
     if (isLeaf) {
         while (count) {
-            let key = decodeText(buffer.buffer.slice(offset, offset + keySize));
+            let key = decodeText(new Uint8Array(buffer.buffer, buffer.byteOffset + offset, keySize));
             let id = buffer.getUint32(offset + keySize, true);
             let size = buffer.getUint32(offset + keySize + 4, true);
             chrList[key] = {id, size};
@@ -1288,6 +1306,15 @@ async function readDataBlock(file, offset, size, compressed, itemsPerSlot, locs,
         let type = buffer.getUint8(offset + 20);
         let itemCount = buffer.getUint16(offset + 22, true);
         offset += 24;
+        let itemSize = type === 1 ? 12 : type === 2 ? 8 : type === 3 ? 4 : 0;
+        if (!itemSize) throw new Error(`format type ${type} invalid`);
+        // sections cover a fixed range: skip the whole section when no locus overlaps it
+        if (locs.length === 0) return;
+        if (type !== 3) blockEnd = 0;
+        if (locs[0][1] >= (blockEnd || Infinity) || locs[locs.length - 1][1] + span <= blockStart) {
+            offset += itemSize * itemCount;
+            continue;
+        }
         if (type === 1) {
             readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount, reduce);
             offset += 12 * itemCount;
@@ -1297,8 +1324,6 @@ async function readDataBlock(file, offset, size, compressed, itemsPerSlot, locs,
         } else if (type === 3) {
             readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStart, blockEnd, itemStep, itemSpan, itemCount, reduce);
             offset += 4 * itemCount;
-        } else {
-            throw new Error(`format type ${type} invalid`);
         }
     }
 }
@@ -1306,10 +1331,14 @@ async function readDataBlock(file, offset, size, compressed, itemsPerSlot, locs,
 
 function readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount, reduce) {
     let step = sampleSpan > 1 ? (span - 1) / (sampleSpan - 1) : span;
-    for (let itemIndex = 0; itemIndex < itemCount; itemIndex += 1) {
+    let lastLocEnd = locs[locs.length - 1][1] + span;
+    // items are sorted and disjoint: jump straight to the first one reaching the first locus
+    let firstItemIndex = searchFirstItem(itemIndex => buffer.getUint32(offset + itemIndex * 12 + 4, true), itemCount, locs[0][1]);
+    for (let itemIndex = firstItemIndex; itemIndex < itemCount; itemIndex += 1) {
         let itemBufferOffset = offset + itemIndex * 12;
         let itemStart = buffer.getUint32(itemBufferOffset, true);
         let itemEnd = buffer.getUint32(itemBufferOffset + 4, true);
+        if (itemStart >= lastLocEnd) break;
         let itemValue = buffer.getFloat32(itemBufferOffset + 8, true);
         readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce);
         if (locs.length === 0) break;
@@ -1319,10 +1348,13 @@ function readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount
 
 function readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, itemSpan, itemCount, reduce) {
     let step = sampleSpan > 1 ? (span - 1) / (sampleSpan - 1) : span;
-    for (let itemIndex = 0; itemIndex < itemCount; itemIndex += 1) {
+    let lastLocEnd = locs[locs.length - 1][1] + span;
+    let firstItemIndex = searchFirstItem(itemIndex => buffer.getUint32(offset + itemIndex * 8, true) + itemSpan, itemCount, locs[0][1]);
+    for (let itemIndex = firstItemIndex; itemIndex < itemCount; itemIndex += 1) {
         let itemBufferOffset = offset + itemIndex * 8;
         let itemStart = buffer.getUint32(itemBufferOffset, true);
         let itemEnd = itemStart + itemSpan;
+        if (itemStart >= lastLocEnd) break;
         let itemValue = buffer.getFloat32(itemBufferOffset + 4, true);
         readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce);
         if (locs.length === 0) break;
@@ -1330,38 +1362,52 @@ function readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, itemSp
 }
 
 
+function searchFirstItem(getItemEnd, itemCount, locStart) {
+    // first item whose end is past locStart, by binary search over the sorted items
+    let low = 0;
+    let high = itemCount;
+    while (low < high) {
+        let middle = (low + high) >> 1;
+        if (getItemEnd(middle) > locStart) high = middle; else low = middle + 1;
+    }
+    return low;
+}
+
+
 function readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce) {
-    let delLocIndexes = [];
+    let delLocCount = 0;
     for (let locIndex = 0; locIndex < locs.length; locIndex += 1) {
-        let locStart = locs[locIndex][1];
+        let loc = locs[locIndex];
+        let locStart = loc[1];
         let locEnd = locStart + span;
-        if (locStart >= itemEnd) continue;
+        if (locStart >= itemEnd) break;
         if (locEnd <= itemStart) {
-            delLocIndexes.push(locIndex);
+            delLocCount = locIndex + 1;
             continue;
         }
         if (reduce) {
             let overlap = Math.min(itemEnd - locStart, locEnd - itemStart, itemEnd - itemStart, span);
             if (overlap > 0) {
-                let locBuffer = locs[locIndex][3];
-                let locBufferOffset = locs[locIndex][2];
+                let locBuffer = loc[3];
+                let locBufferOffset = loc[2];
                 locBuffer[locBufferOffset] = reduce(locBuffer[locBufferOffset], overlap, itemValue);
             }
         } else {
-            let locBuffer = locs[locIndex][3];
-            let locBufferOffset = locs[locIndex][2] * sampleSpan;
+            let locBuffer = loc[3];
+            let locBufferOffset = loc[2] * sampleSpan;
             let sampleSpanStart = Math.max(Math.ceil((itemStart - locStart) / step), 0);
             let sampleSpanEnd = Math.min(Math.ceil((itemEnd - locStart) / step), sampleSpan);
-            for (let sampleSpanIndex = sampleSpanStart; sampleSpanIndex < sampleSpanEnd; sampleSpanIndex += 1) {
-                locBuffer[locBufferOffset + sampleSpanIndex] = itemValue;
+            if (step === 1) {
+                locBuffer.fill(itemValue, locBufferOffset + sampleSpanStart, locBufferOffset + sampleSpanEnd);
+            } else {
+                for (let sampleSpanIndex = sampleSpanStart; sampleSpanIndex < sampleSpanEnd; sampleSpanIndex += 1) {
+                    locBuffer[locBufferOffset + sampleSpanIndex] = itemValue;
+                }
             }
         }
     }
-    if (delLocIndexes.length > 0) {
-        for (let i = delLocIndexes.length - 1; i >= 0; i -= 1) {
-            locs.splice(delLocIndexes[i], 1);
-        }
-    }
+    // locs are sorted, so the ones left behind by this item are always a prefix
+    if (delLocCount > 0) locs.splice(0, delLocCount);
 }
 
 
@@ -1373,20 +1419,36 @@ function readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStar
         let locEnd = locStart + span;
         let locBlockStart = Math.max(blockStart, locStart);
         let locBlockEnd = Math.min(blockEnd, locEnd);
+        if (locBlockEnd <= locBlockStart) continue;
         let locBuffer = loc[3];
+        // items are contiguous fixed-size bins: walk items overlapping the locus instead of
+        // walking every base (reduce) or every sample (values), which costs itemStep times more
+        let firstItem = Math.max(Math.floor((locBlockStart - blockStart) / itemStep), 0);
+        let lastItem = Math.min(Math.ceil((locBlockEnd - blockStart) / itemStep), itemCount);
         if (reduce) {
             let locBufferOffset = loc[2];
-            for (let locBlock = locBlockStart; locBlock < locBlockEnd; locBlock += 1) {
-                let blockBufferFloatIndex = (locBlock - blockStart) / itemStep;
-                let blockBufferIndex = Math.floor(blockBufferFloatIndex);
-                if (blockBufferIndex < itemCount && blockBufferFloatIndex - blockBufferIndex < itemSpanOverStep) {
-                    let itemValue = buffer.getFloat32(offset + blockBufferIndex * 4, true);
-                    locBuffer[locBufferOffset] = reduce(locBuffer[locBufferOffset], 1, itemValue);
-                }
+            for (let itemIndex = firstItem; itemIndex < lastItem; itemIndex += 1) {
+                let itemStart = blockStart + itemIndex * itemStep;
+                let coveredStart = Math.max(itemStart, locBlockStart);
+                let coveredEnd = Math.min(itemStart + itemSpan, locBlockEnd);
+                if (coveredEnd <= coveredStart) continue;
+                let itemValue = buffer.getFloat32(offset + itemIndex * 4, true);
+                locBuffer[locBufferOffset] = reduce(locBuffer[locBufferOffset], coveredEnd - coveredStart, itemValue);
             }
             continue;
         }
         let locBufferOffset = loc[2] * sampleSpan;
+        if (step === 1) {
+            for (let itemIndex = firstItem; itemIndex < lastItem; itemIndex += 1) {
+                let itemStart = blockStart + itemIndex * itemStep;
+                let coveredStart = Math.max(itemStart, locBlockStart);
+                let coveredEnd = Math.min(itemStart + itemSpan, locBlockEnd);
+                if (coveredEnd <= coveredStart) continue;
+                let itemValue = buffer.getFloat32(offset + itemIndex * 4, true);
+                locBuffer.fill(itemValue, locBufferOffset + coveredStart - locStart, locBufferOffset + coveredEnd - locStart);
+            }
+            continue;
+        }
         let locBlockIndex = Math.ceil((locBlockStart - locStart) / step);
         while (locBlockIndex < sampleSpan && locStart + locBlockIndex * step < locBlockEnd) {
             let locBlock = locStart + locBlockIndex * step;
