@@ -4742,7 +4742,7 @@ class TextInputField extends Field {
             value = this.data.lastValid;
         };
         if (!this.data.forceLastValid) this.data.valid = valid;
-        if (this.inputNode.textContent !== value.toString()) {
+        if (this.inputNode.textContent !== value.toString() || value.toString() === "") {
             this.inputNode.textContent = value;
         }
         if (valid) {
