@@ -916,7 +916,7 @@ class NodeFile {
     }
 
     close() {
-        this.fileHandle.close();
+        return this.fileHandle.close();
     }
 
 }
@@ -929,8 +929,7 @@ class BrowserFile {
     }
 
     async read(offset, length) {
-        let out = await this.blob.slice(offset, offset + length).arrayBuffer();
-        return out
+        return await this.blob.slice(offset, offset + length).arrayBuffer();
     }
 
     close() {}
@@ -982,7 +981,7 @@ class LinkedList {
         this.length = 0;
     }
 
-    addToTop(data) {
+    addOnTop(data) {
         let node = {up: null, data, down: this.top ?? null};
         if (this.length >= 1) {
             this.top.up = node;
@@ -991,6 +990,21 @@ class LinkedList {
         }
         this.top = node;
         this.length += 1;
+    }
+
+    moveToTop(node) {
+        if (this.length <= 1 || node === this.top) return;
+        let initialNodeUp = node.up;
+        if (node.down) node.down.up = node.up;
+        if (node.up) node.up.down = node.down;
+        node.up = null;
+        node.down = this.top;
+        this.top.up = node;
+        this.top = node;
+        if (node === this.bottom) {
+            this.bottom = initialNodeUp;
+            this.bottom.down = null;
+        };
     }
 
     popBottom() {
@@ -1007,21 +1021,6 @@ class LinkedList {
         return node.data;
     }
 
-    promoteToTop(node) {
-        if (this.length <= 1 || node === this.top) return;
-        let initialNodeUp = node.up;
-        if (node.down) node.down.up = node.up;
-        if (node.up) node.up.down = node.down;
-        node.up = null;
-        node.down = this.top;
-        this.top.up = node;
-        this.top = node;
-        if (node === this.bottom) {
-            this.bottom = initialNodeUp;
-            this.bottom.down = null;
-        };
-    }
-
     *nodes() {
         let node = this.top;
         while (node) {
@@ -1033,7 +1032,7 @@ class LinkedList {
 }
 
 
-class BufferedFile {
+class MultipleBufferedFile {
 
     constructor(file, maxBufferCount=25, bufferSize=131072) {
         this.file = file;
@@ -1046,7 +1045,7 @@ class BufferedFile {
         for (let node of this.buffers.nodes()) {
             let buffer = node.data;
             if (offset >= buffer.offset && offset + length <= buffer.offset + buffer.length) {
-                this.buffers.promoteToTop(node);
+                this.buffers.moveToTop(node);
                 let start = offset - buffer.offset;
                 let arrayBuffer = await buffer.buffer;
                 return new Uint8Array(arrayBuffer, start, Math.min(length, arrayBuffer.byteLength - start));
@@ -1056,12 +1055,9 @@ class BufferedFile {
             this.buffers.popBottom();
         }
         let bufferLength = Math.max(length, this.bufferSize);
-        let buffer = {
-            buffer: this.file.read(offset, bufferLength),
-            offset,
-            length: bufferLength
-        };
-        this.buffers.addToTop(buffer);
+        let buffer = this.file.read(offset, bufferLength);
+        buffer = {buffer, offset, length: bufferLength};
+        this.buffers.addOnTop(buffer);
         let arrayBuffer = await buffer.buffer;
         return new Uint8Array(arrayBuffer, 0, Math.min(length, arrayBuffer.byteLength));
     }
@@ -1071,6 +1067,45 @@ class BufferedFile {
     }
 
 }
+
+
+class Semaphore {
+
+    constructor(count) {
+        this.count = count;
+        this.queue = [];
+    }
+
+    acquire() {
+        if (this.count > 0) {
+            this.count -= 1;
+            return Promise.resolve();
+        }
+        return new Promise(resolve => this.queue.push(resolve));
+    }
+
+    release() {
+        // a waiting task takes the slot over directly, so the count stays exact
+        let next = this.queue.shift();
+        if (next) next(); else this.count += 1;
+    }
+
+    async run(task) {
+        await this.acquire();
+        try {
+            return await task();
+        } finally {
+            this.release();
+        }
+    }
+
+}
+
+
+// the r-tree walk would otherwise start every leaf block read at once, each holding a
+// 128 KiB window plus a decoded block until it is processed: 13000 loci in one call reached
+// 600 reads in flight and about 1 GB of memory; this bound costs nothing measurable
+const MAX_BLOCKS_IN_FLIGHT = 32;
 
 
 async function readFile(file, offset, length, compressed) {
@@ -1085,8 +1120,10 @@ async function readFile(file, offset, length, compressed) {
 async function decompress(buffer) {
     let decompressor = new DecompressionStream("deflate");
     let writer = decompressor.writable.getWriter();
-    writer.write(buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer);
-    writer.close();
+    // a corrupt block rejects these two promises as well as reader.read(): the read is what
+    // the caller awaits, so the two are silenced instead of being left unhandled
+    writer.write(buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer).catch(() => {});
+    writer.close().catch(() => {});
     let reader = decompressor.readable.getReader();
     let chunks = [];
     let total = 0;
@@ -1110,8 +1147,9 @@ function decodeText(buffer) {
 
 async function readHeader(file) {
     let header = await readCommonHeader(file);
-    header.zoomLevels = await readZoomlevels(file, 64, header.zoomLevels);
+    let zoomLevels = await readZoomlevels(file, 64, header.zoomLevels);
     let [keySize, chrList] = await readChrTree(file, header.chrTreeOffset);
+    header.zoomLevels = zoomLevels;
     header.chrKeySize = keySize;
     header.chrList = chrList;
     return header;
@@ -1149,8 +1187,10 @@ async function readZoomlevels(file, offset, count) {
 
 async function readChrTree(file, offset) {
     let buffer = await readFile(file, offset, 32);
+    if (buffer.getUint32(0, true) !== 0x78CA8C91) throw new Error("invalid chromosome tree");
     let keySize = buffer.getUint32(8, true);
-    return [keySize, await readChrTreeNode(file, offset + 32, keySize)];
+    let chrTree = await readChrTreeNode(file, offset + 32, keySize);
+    return [keySize, chrTree];
 }
 
 
@@ -1188,35 +1228,43 @@ function formatInputsOutputs(locsLists, sampleSpan, chrList, chrKeySize, initial
         let buffer = new Float32Array(locs.length * sampleSpan);
         if (initial !== 0) buffer.fill(initial);
         for (let [index, [chrName, start]] of locs.entries()) {
-            let chrKey = chrName.slice(0, chrKeySize);
-            if (chrList[chrKey] == null) {
-                chrKey = chrName.match(/^chr.+/i)
-                    ? chrName.slice(3).slice(0, chrKeySize)
-                    : `chr${chrName}`.slice(0, chrKeySize);
-                if (chrList[chrKey] == null) {
-                    let keys = Object.keys(chrList).join(", ");
-                    throw new Error(`chromosome ${chrName} not in bigwig (${keys})`);
-                }
-            }
-            let chrId = chrList[chrKey].id;
+            // a NaN start would otherwise sort anywhere and silently come back as zeros
+            if (!Number.isFinite(start)) throw new Error(`locus ${index} (${chrName}) has start ${start}`);
+            let chrId = findChrId(chrName, chrList, chrKeySize);
             flatList.push([chrId, start, index, buffer]);
         }
         buffers.push(buffer);
     }
-    flatList.sort((a, b) => a[1] - b[1]);
-    flatList.sort((a, b) => a[0] - b[0]);
+    flatList.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     return [flatList, buffers];
 }
 
 
-async function readDataTree(file, offset, compressed, locs, span, sampleSpan, reduce, isZoom) {
-    let buffer = await readFile(file, offset, 48);
-    let itemsPerSlot = buffer.getUint32(40, true);
-    return readDataTreeNode(file, offset + 48, compressed, itemsPerSlot, locs, 0, locs.length, span, sampleSpan, reduce, isZoom);
+function findChrId(chrName, chrList, chrKeySize) {
+    let chrKey = chrName.slice(0, chrKeySize);
+    if (chrList[chrKey] == null) {
+        chrKey = chrName.match(/^chr.+/i)
+            ? chrName.slice(3).slice(0, chrKeySize)
+            : `chr${chrName}`.slice(0, chrKeySize);
+        if (chrList[chrKey] == null) {
+            let keys = Object.keys(chrList);
+            let shown = keys.slice(0, 20).join(", ") + (keys.length > 20 ? `, ... ${keys.length - 20} more` : "");
+            throw new Error(`chromosome ${chrName} not in bigwig (${shown})`);
+        }
+    }
+    return chrList[chrKey].id;
 }
 
 
-async function readDataTreeNode(file, offset, compressed, itemsPerSlot, locs, startLocIndex, endLocIndex, span, sampleSpan, reduce, isZoom) {
+async function readDataTree(file, offset, compressed, locs, span, sampleSpan, reduce) {
+    let buffer = await readFile(file, offset, 48);
+    if (buffer.getUint32(0, true) !== 0x2468ACE0) throw new Error("invalid data index");
+    let limiter = new Semaphore(MAX_BLOCKS_IN_FLIGHT);
+    return readDataTreeNode(file, offset + 48, compressed, locs, 0, locs.length, span, sampleSpan, reduce, limiter);
+}
+
+
+async function readDataTreeNode(file, offset, compressed, locs, startLocIndex, endLocIndex, span, sampleSpan, reduce, limiter) {
     // on first call: offset = header.fullIndexOffset + 48, startLocIndex = 0, endLocIndex = locs.length
     let buffer = await readFile(file, offset, 4);
     let isLeaf = buffer.getUint8(0);
@@ -1231,9 +1279,9 @@ async function readDataTreeNode(file, offset, compressed, itemsPerSlot, locs, st
         let blockStart = buffer.getUint32(blockBufferOffset + 4, true);
         let blockChrEnd = buffer.getUint32(blockBufferOffset + 8, true);
         let blockEnd = buffer.getUint32(blockBufferOffset + 12, true);
-        let blockSpan = blockEnd - blockStart;
+        // a block crossing chromosomes has no meaningful length
+        let blockSpan = blockChrStart === blockChrEnd ? blockEnd - blockStart : Infinity;
         let blockLocs = [];
-        let blockStartLocIndex = startLocIndex;
         let blockEndLocIndex = startLocIndex;
         for (let locIndex = startLocIndex; locIndex < endLocIndex; locIndex += 1) {
             let loc = locs[locIndex];
@@ -1241,6 +1289,7 @@ async function readDataTreeNode(file, offset, compressed, itemsPerSlot, locs, st
             let locStart = loc[1];
             let locEnd = locStart + span;
             if (locChr < blockChrStart || (locChr <= blockChrStart && locEnd <= blockStart)) {
+                // blocks are sorted: a locus before this block is before the following ones too
                 startLocIndex = locIndex + 1;
                 continue;
             }
@@ -1254,17 +1303,13 @@ async function readDataTreeNode(file, offset, compressed, itemsPerSlot, locs, st
             blockEndLocIndex = locIndex + 1;
             totalOverlap += overlap;
         }
-        if (blockEndLocIndex > blockStartLocIndex) {
+        if (blockEndLocIndex > startLocIndex) {
             let blockOffset = Number(buffer.getBigUint64(blockBufferOffset + 16, true));
             if (isLeaf) {
                 let blockSize = Number(buffer.getBigUint64(blockBufferOffset + 24, true));
-                if (isZoom) {
-                    promises.push(readZoomDataBlock(file, blockOffset, blockSize, compressed, itemsPerSlot, blockStart, blockEnd));
-                } else {
-                    promises.push(readDataBlock(file, blockOffset, blockSize, compressed, itemsPerSlot, blockLocs, span, sampleSpan, reduce));
-                }
+                promises.push(limiter.run(() => readDataBlock(file, blockOffset, blockSize, compressed, blockLocs, span, sampleSpan, reduce)));
             } else {
-                promises.push(readDataTreeNode(file, blockOffset, compressed, itemsPerSlot, locs, blockStartLocIndex, blockEndLocIndex, span, sampleSpan, reduce, isZoom));
+                promises.push(readDataTreeNode(file, blockOffset, compressed, locs, startLocIndex, blockEndLocIndex, span, sampleSpan, reduce, limiter));
             }
         }
     }
@@ -1273,32 +1318,17 @@ async function readDataTreeNode(file, offset, compressed, itemsPerSlot, locs, st
 }
 
 
-async function readZoomDataBlock(file, offset, size, compressed, itemsPerSlot, locs, span, sampleSpan, reduce) {
+async function readDataBlock(file, offset, size, compressed, locs, span, sampleSpan, reduce) {
     let buffer = await readFile(file, offset, size, compressed);
+    // sample i sits at offset i * stepNum / stepDen from the locus start; the step is kept as
+    // a ratio so that boundary sample indices come from exact integer arithmetic
+    let stepNum = sampleSpan > 1 ? span - 1 : span;
+    let stepDen = sampleSpan > 1 ? sampleSpan - 1 : 1;
     offset = 0;
-    while (itemsPerSlot > 0) {
-        let chrId = buffer.getUint32(offset, true);
-        let start = buffer.getUint32(offset + 4, true);
-        let end = buffer.getUint32(offset + 8, true);
-        let validCount = buffer.getUint32(offset + 12, true);
-        let minValue = buffer.getUint32(offset + 16, true);
-        let maxValue = buffer.getUint32(offset + 20, true);
-        let sum = buffer.getUint32(offset + 24, true);
-        let sumSquares = buffer.getUint32(offset + 28, true);
-        //console.log(chrId, start, end, validCount, "|", minValue, maxValue, sum, sumSquares);
-
-        offset += 32;
-        itemsPerSlot -= 1;
-    }
-}
-
-
-async function readDataBlock(file, offset, size, compressed, itemsPerSlot, locs, span, sampleSpan, reduce) {
-    let buffer = await readFile(file, offset, size, compressed);
-    offset = 0;
-    // a block holds as many sections as fit in it: itemsPerSlot counts index items per
-    // r-tree leaf slot (always 1 in kent-written files), not sections, so it cannot bound this
+    // a block holds as many sections as fit in it (one in kent-written files), each covering
+    // one chromosome; sections and loci are both sorted by chromosome then start
     while (offset + 24 <= buffer.byteLength) {
+        let chrId = buffer.getUint32(offset, true);
         let blockStart = buffer.getUint32(offset + 4, true);
         let blockEnd = buffer.getUint32(offset + 8, true);
         let itemStep = buffer.getUint32(offset + 12, true);
@@ -1308,29 +1338,37 @@ async function readDataBlock(file, offset, size, compressed, itemsPerSlot, locs,
         offset += 24;
         let itemSize = type === 1 ? 12 : type === 2 ? 8 : type === 3 ? 4 : 0;
         if (!itemSize) throw new Error(`format type ${type} invalid`);
-        // sections cover a fixed range: skip the whole section when no locus overlaps it
+        // loci on an earlier chromosome cannot match this section nor any later one
+        let skipCount = 0;
+        while (skipCount < locs.length && locs[skipCount][0] < chrId) skipCount += 1;
+        if (skipCount > 0) locs.splice(0, skipCount);
         if (locs.length === 0) return;
+        let sectionLocCount = 0;
+        while (sectionLocCount < locs.length && locs[sectionLocCount][0] === chrId) sectionLocCount += 1;
+        // the section readers drop the loci they leave behind: the list itself is handed over
+        // when it is all on this chromosome, a copy otherwise
+        let sectionLocs = sectionLocCount === locs.length ? locs : locs.slice(0, sectionLocCount);
+        // sections cover a fixed range: skip the whole section when no locus overlaps it
         if (type !== 3) blockEnd = 0;
-        if (locs[0][1] >= (blockEnd || Infinity) || locs[locs.length - 1][1] + span <= blockStart) {
+        if (sectionLocs.length === 0
+            || sectionLocs[0][1] >= (blockEnd || Infinity)
+            || sectionLocs[sectionLocs.length - 1][1] + span <= blockStart) {
             offset += itemSize * itemCount;
             continue;
         }
         if (type === 1) {
-            readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount, reduce);
-            offset += 12 * itemCount;
+            readDataBlockBedgraph(buffer, offset, sectionLocs, span, sampleSpan, stepNum, stepDen, itemCount, reduce);
         } else if (type === 2) {
-            readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, itemSpan, itemCount, reduce);
-            offset += 8 * itemCount;
-        } else if (type === 3) {
-            readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStart, blockEnd, itemStep, itemSpan, itemCount, reduce);
-            offset += 4 * itemCount;
+            readDataBlockVariableWig(buffer, offset, sectionLocs, span, sampleSpan, stepNum, stepDen, itemSpan, itemCount, reduce);
+        } else {
+            readDataBlockFixedWig(buffer, offset, sectionLocs, span, sampleSpan, stepNum, stepDen, blockStart, blockEnd, itemStep, itemSpan, itemCount, reduce);
         }
+        offset += itemSize * itemCount;
     }
 }
 
 
-function readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount, reduce) {
-    let step = sampleSpan > 1 ? (span - 1) / (sampleSpan - 1) : span;
+function readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, stepNum, stepDen, itemCount, reduce) {
     let lastLocEnd = locs[locs.length - 1][1] + span;
     // items are sorted and disjoint: jump straight to the first one reaching the first locus
     let firstItemIndex = searchFirstItem(itemIndex => buffer.getUint32(offset + itemIndex * 12 + 4, true), itemCount, locs[0][1]);
@@ -1340,14 +1378,13 @@ function readDataBlockBedgraph(buffer, offset, locs, span, sampleSpan, itemCount
         let itemEnd = buffer.getUint32(itemBufferOffset + 4, true);
         if (itemStart >= lastLocEnd) break;
         let itemValue = buffer.getFloat32(itemBufferOffset + 8, true);
-        readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce);
+        readDataBlockInterval(locs, span, sampleSpan, stepNum, stepDen, itemStart, itemEnd, itemValue, reduce);
         if (locs.length === 0) break;
     }
 }
 
 
-function readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, itemSpan, itemCount, reduce) {
-    let step = sampleSpan > 1 ? (span - 1) / (sampleSpan - 1) : span;
+function readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, stepNum, stepDen, itemSpan, itemCount, reduce) {
     let lastLocEnd = locs[locs.length - 1][1] + span;
     let firstItemIndex = searchFirstItem(itemIndex => buffer.getUint32(offset + itemIndex * 8, true) + itemSpan, itemCount, locs[0][1]);
     for (let itemIndex = firstItemIndex; itemIndex < itemCount; itemIndex += 1) {
@@ -1356,9 +1393,9 @@ function readDataBlockVariableWig(buffer, offset, locs, span, sampleSpan, itemSp
         let itemEnd = itemStart + itemSpan;
         if (itemStart >= lastLocEnd) break;
         let itemValue = buffer.getFloat32(itemBufferOffset + 4, true);
-        readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce);
+        readDataBlockInterval(locs, span, sampleSpan, stepNum, stepDen, itemStart, itemEnd, itemValue, reduce);
         if (locs.length === 0) break;
-    }   
+    }
 }
 
 
@@ -1374,7 +1411,15 @@ function searchFirstItem(getItemEnd, itemCount, locStart) {
 }
 
 
-function readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd, itemValue, reduce) {
+function sampleIndexFrom(offset, stepNum, stepDen) {
+    // first sample index at or past `offset` bases from the locus start, i.e. ceil(offset / step)
+    // with step = stepNum / stepDen: the quotient of two integers is correctly rounded, so this
+    // ceiling is exact where ceil(offset / step) on a pre-divided step is off by one at boundaries
+    return Math.ceil(offset * stepDen / stepNum);
+}
+
+
+function readDataBlockInterval(locs, span, sampleSpan, stepNum, stepDen, itemStart, itemEnd, itemValue, reduce) {
     let delLocCount = 0;
     for (let locIndex = 0; locIndex < locs.length; locIndex += 1) {
         let loc = locs[locIndex];
@@ -1393,17 +1438,12 @@ function readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd,
                 locBuffer[locBufferOffset] = reduce(locBuffer[locBufferOffset], overlap, itemValue);
             }
         } else {
+            // the samples inside one item are contiguous
             let locBuffer = loc[3];
             let locBufferOffset = loc[2] * sampleSpan;
-            let sampleSpanStart = Math.max(Math.ceil((itemStart - locStart) / step), 0);
-            let sampleSpanEnd = Math.min(Math.ceil((itemEnd - locStart) / step), sampleSpan);
-            if (step === 1) {
-                locBuffer.fill(itemValue, locBufferOffset + sampleSpanStart, locBufferOffset + sampleSpanEnd);
-            } else {
-                for (let sampleSpanIndex = sampleSpanStart; sampleSpanIndex < sampleSpanEnd; sampleSpanIndex += 1) {
-                    locBuffer[locBufferOffset + sampleSpanIndex] = itemValue;
-                }
-            }
+            let sampleStart = Math.max(sampleIndexFrom(itemStart - locStart, stepNum, stepDen), 0);
+            let sampleEnd = Math.min(sampleIndexFrom(itemEnd - locStart, stepNum, stepDen), sampleSpan);
+            locBuffer.fill(itemValue, locBufferOffset + sampleStart, locBufferOffset + sampleEnd);
         }
     }
     // locs are sorted, so the ones left behind by this item are always a prefix
@@ -1411,9 +1451,7 @@ function readDataBlockInterval(locs, span, sampleSpan, step, itemStart, itemEnd,
 }
 
 
-function readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStart, blockEnd, itemStep, itemSpan, itemCount, reduce) {
-    let step = sampleSpan > 1 ? (span - 1) / (sampleSpan - 1) : span;
-    let itemSpanOverStep = itemSpan / itemStep;
+function readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, stepNum, stepDen, blockStart, blockEnd, itemStep, itemSpan, itemCount, reduce) {
     for (let loc of locs) {
         let locStart = loc[1];
         let locEnd = locStart + span;
@@ -1438,7 +1476,7 @@ function readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStar
             continue;
         }
         let locBufferOffset = loc[2] * sampleSpan;
-        if (step === 1) {
+        if (stepNum === stepDen) {
             for (let itemIndex = firstItem; itemIndex < lastItem; itemIndex += 1) {
                 let itemStart = blockStart + itemIndex * itemStep;
                 let coveredStart = Math.max(itemStart, locBlockStart);
@@ -1449,17 +1487,19 @@ function readDataBlockFixedWig(buffer, offset, locs, span, sampleSpan, blockStar
             }
             continue;
         }
-        let locBlockIndex = Math.ceil((locBlockStart - locStart) / step);
-        while (locBlockIndex < sampleSpan && locStart + locBlockIndex * step < locBlockEnd) {
-            let locBlock = locStart + locBlockIndex * step;
-            let blockBufferFloatIndex = (locBlock - blockStart) / itemStep;
-            let blockBufferIndex = Math.floor(blockBufferFloatIndex);
-            if (blockBufferIndex < itemCount && blockBufferFloatIndex - blockBufferIndex < itemSpanOverStep) {
-                let locBufferIndex = locBufferOffset + locBlockIndex;
-                let itemValue = buffer.getFloat32(offset + blockBufferIndex * 4, true);
-                locBuffer[locBufferIndex] = itemValue;
-            };
-            locBlockIndex += 1;
+        // one sample per step: sample s sits at base locStart + s * stepNum / stepDen, inside
+        // item floor((base - blockStart) / itemStep) when that base falls within the item's span;
+        // both are computed on the exact ratio itemNum / itemDen
+        let sampleIndex = sampleIndexFrom(locBlockStart - locStart, stepNum, stepDen);
+        let sampleEnd = Math.min(sampleIndexFrom(locBlockEnd - locStart, stepNum, stepDen), sampleSpan);
+        let itemDen = itemStep * stepDen;
+        for (; sampleIndex < sampleEnd; sampleIndex += 1) {
+            let itemNum = sampleIndex * stepNum + (locStart - blockStart) * stepDen;
+            let itemIndex = Math.floor(itemNum / itemDen);
+            if (itemIndex >= itemCount) break;
+            if ((itemNum - itemIndex * itemDen) * itemStep < itemSpan * itemDen) {
+                locBuffer[locBufferOffset + sampleIndex] = buffer.getFloat32(offset + itemIndex * 4, true);
+            }
         }
     }
 }
@@ -1473,22 +1513,13 @@ class Bigwig {
     }
 
     static open(file, mode="r") {
-        if (mode === "r") {
-            let header = readHeader(file);
-            return new this.prototype.constructor(file, header);
-        } else {
-            throw new Error("only read mode implemented");
-        }
+        if (mode !== "r") throw new Error("only read mode implemented");
+        return new this(file, readHeader(file));
     }
 
     async getValuesAtZoomLevel(locsLists, span, sampleSpan, zoomLevel) {
-        let header = await this.header;
-        let [locs, buffers] = formatInputsOutputs(locsLists, sampleSpan, header.chrList, header.chrKeySize);
-        let offset = zoomLevel < 0
-            ? header.fullIndexOffset
-            : header.zoomLevels[zoomLevel].indexOffset;
-        await readDataTree(this.file, offset, header.uncompressBufSize, locs, span, sampleSpan, null, true);
-        return buffers;
+        // the zoom indexes are parsed into header.zoomLevels but their blocks are not read yet
+        throw new Error("reading zoom levels is not implemented");
     }
 
     async getValues(locsLists, span, sampleSpan) {
@@ -1499,6 +1530,8 @@ class Bigwig {
     }
 
     async getAverages(locsLists, span, mode) {
+        // bases without data count as 0 for MEAN and the norms (the sum is divided by the full
+        // span) but are ignored by MIN and MAX, which only see the items present
         mode = mode.toUpperCase();
         let [reduce, finalize, initial] =
             mode === "MEAN" ? [(last, count, value) => last + count * value, value => value / span, 0] :
@@ -1533,47 +1566,66 @@ function logProgress(message) {
 }
 
 
+function openFile(file) {
+    // {url}, {blob}, a Blob itself, or {fd: <fs.promises.FileHandle>} in node
+    let source = file.url != null ? new URLFile(file.url) :
+        file.blob != null ? new BrowserFile(file.blob) :
+        typeof Blob !== "undefined" && file instanceof Blob ? new BrowserFile(file) :
+        file.fd != null ? new NodeFile(file.fd) :
+        null;
+    if (source == null) throw new Error("file must be a Blob or have a url, blob or fd");
+    return new MultipleBufferedFile(source);
+}
+
+
 async function getValues(file, locsLists, span, sampleSpan) {
-    file = file.url == null
-        ? new BrowserFile(file.blob)
-        : new URLFile(file.url);
-    file = new BufferedFile(file);
-    let bigwig = Bigwig.open(file);
-    let result = await bigwig.getValues(locsLists, span, sampleSpan);
-    await bigwig.close();
-    return result;
+    let bigwig = Bigwig.open(openFile(file));
+    try {
+        return await bigwig.getValues(locsLists, span, sampleSpan);
+    } finally {
+        await bigwig.close();
+    }
 }
 
 
 async function getAverages(file, locsLists, span, mode) {
-    file = file.url == null
-        ? new BrowserFile(file.blob)
-        : new URLFile(file.url);
-    file = new BufferedFile(file);
-    let bigwig = Bigwig.open(file);
-    let result = await bigwig.getAverages(locsLists, span, mode);
-    await bigwig.close();
-    return result;
+    let bigwig = Bigwig.open(openFile(file));
+    try {
+        return await bigwig.getAverages(locsLists, span, mode);
+    } finally {
+        await bigwig.close();
+    }
 }
 
 
-onmessage = async event => {
-    let {id, target, args} = event.data;
-    try {
-        let method = target.match(/^\w+$/) ? eval(target) : null;
-        let output = await method(...args);
-        let convert = null;
-        let transfer = [];
-        if (ArrayBuffer.isView(output)) {
-            convert = `buffer => new ${output.constructor.name}(buffer)`;
-            output = output.buffer;
-            transfer = [output];
+if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
+    // loaded as a web worker by the read coverage page: run the requested function
+    onmessage = async event => {
+        let {id, target, args} = event.data;
+        try {
+            let method = {getValues, getAverages}[target];
+            if (method == null) throw new Error(`unknown target ${target}`);
+            let output = await method(...args);
+            // typed arrays are handed over by transferring their buffers instead of copying them
+            let convert = null;
+            let transfer = [];
+            if (ArrayBuffer.isView(output)) {
+                convert = `buffer => new ${output.constructor.name}(buffer)`;
+                transfer = [output.buffer];
+                output = output.buffer;
+            } else if (Array.isArray(output) && output.length && output.every(ArrayBuffer.isView)) {
+                convert = `buffers => buffers.map(buffer => new ${output[0].constructor.name}(buffer))`;
+                transfer = output.map(view => view.buffer);
+                output = transfer;
+            }
+            postMessage({id, output, convert}, transfer);
+        } catch (error) {
+            postMessage({id, error});
         }
-        postMessage({id, output, convert}, transfer);
-    } catch (error) {
-        postMessage({id, error});
-    }
-};
+    };
+} else if (typeof module !== "undefined") {
+    module.exports = {Bigwig, MultipleBufferedFile, NodeFile, BrowserFile, URLFile, getValues, getAverages};
+}
 </script><script type="javascript/worker" js-worker="zip">"use strict";
 
 
